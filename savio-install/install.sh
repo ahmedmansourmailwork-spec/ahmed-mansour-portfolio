@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Savio — one-shot server installer
+#
+# Usage (as root):
+#   curl -fsSL <install.sh URL> | bash -s -- <savio.tar.gz URL>
+#
+# What it does:
+#   1. Downloads the Savio app tarball and extracts it to /opt/savio
+#      (a previous /opt/savio is moved aside to /opt/savio.prev-<timestamp>;
+#      its .env and data/ are carried over so re-runs lose nothing).
+#   2. Installs production npm dependencies.
+#   3. Generates /opt/savio/.env with fresh secrets ONLY if none exists.
+#   4. Installs + enables + starts the savio systemd service (user: savio).
+#   5. Adds nginx server blocks for savio.website / www / app (proxy :3100).
+#      The existing elnahal-erp nginx config is NEVER touched.
+#   6. Tries to obtain Let's Encrypt certificates (warning only on failure).
+#   7. Prints a summary box with the Meta webhook values, then the exact
+#      line: SAVIO_INSTALL_DONE
+#
+# The script is idempotent and fails loudly. It sets NO resource limits.
+# =============================================================================
+set -euo pipefail
+
+APP_DIR=/opt/savio
+APP_PORT=3100
+DOMAINS=(savio.website www.savio.website app.savio.website)
+CERT_EMAIL=ahmedmansour.mailwork@gmail.com
+NGINX_SITE=/etc/nginx/sites-available/savio
+NGINX_LINK=/etc/nginx/sites-enabled/savio
+
+log()  { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
+warn() { printf '\n\033[1;33m!! WARNING: %s\033[0m\n' "$*" >&2; }
+die()  { printf '\n\033[1;31m!! ERROR: %s\033[0m\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- preflight --
+[ "$(id -u)" -eq 0 ] || die "This installer must run as root."
+TARBALL_URL="${1:-}"
+[ -n "$TARBALL_URL" ] || die "Usage: install.sh <savio.tar.gz URL>  (tarball URL missing)"
+
+command -v curl >/dev/null    || die "curl is not installed."
+command -v tar >/dev/null     || die "tar is not installed."
+command -v systemctl >/dev/null || die "systemctl not found — is this a systemd host?"
+command -v nginx >/dev/null   || die "nginx is not installed."
+
+command -v node >/dev/null || die "node is not installed. Install Node >= 22.5 first."
+NODE_VER="$(node -p 'process.versions.node')"
+node -e "const[a,b]=process.versions.node.split('.').map(Number);process.exit(a>22||(a===22&&b>=5)?0:1)" \
+  || die "Node $NODE_VER is too old — Savio needs Node >= 22.5 (it uses node:sqlite)."
+command -v npm >/dev/null || die "npm is not installed."
+log "Preflight OK — node v$NODE_VER, npm $(npm -v)"
+
+# ------------------------------------------------------------- system user --
+if ! id savio >/dev/null 2>&1; then
+  log "Creating system user 'savio'"
+  useradd --system --home-dir "$APP_DIR" --no-create-home --shell /usr/sbin/nologin savio
+fi
+
+# ------------------------------------------------- move previous install ----
+STAMP="$(date +%Y%m%d-%H%M%S)"
+PREV_DIR=""
+if [ -d "$APP_DIR" ] && [ -n "$(ls -A "$APP_DIR" 2>/dev/null)" ]; then
+  PREV_DIR="/opt/savio.prev-$STAMP"
+  log "Previous install found — moving it aside to $PREV_DIR"
+  mv "$APP_DIR" "$PREV_DIR"
+fi
+mkdir -p "$APP_DIR"
+
+# ---------------------------------------------------------------- download --
+TMP_TGZ="$(mktemp /tmp/savio-XXXXXX.tar.gz)"
+trap 'rm -f "$TMP_TGZ"' EXIT
+log "Downloading app tarball"
+curl -fsSL "$TARBALL_URL" -o "$TMP_TGZ" || die "Download failed: $TARBALL_URL"
+if [[ "$TARBALL_URL" == *.b64 ]]; then
+  base64 -d "$TMP_TGZ" > "$TMP_TGZ.raw" && mv "$TMP_TGZ.raw" "$TMP_TGZ" || die "base64 decode failed for: $TARBALL_URL"
+  log "Decoded base64 tarball"
+fi
+log "Extracting to $APP_DIR"
+tar -xzf "$TMP_TGZ" -C "$APP_DIR"
+[ -f "$APP_DIR/package.json" ] || die "Tarball looks wrong: $APP_DIR/package.json missing after extract."
+[ -f "$APP_DIR/src/server.js" ] || die "Tarball looks wrong: $APP_DIR/src/server.js missing after extract."
+
+# ------------------------------------------- carry over .env and data/ -----
+# Re-runs must not lose the production secrets or the live database.
+if [ -n "$PREV_DIR" ]; then
+  if [ -f "$PREV_DIR/.env" ] && [ ! -f "$APP_DIR/.env" ]; then
+    log "Carrying over existing .env from previous install (secrets preserved)"
+    cp "$PREV_DIR/.env" "$APP_DIR/.env"
+  fi
+  if [ -d "$PREV_DIR/data" ] && [ ! -d "$APP_DIR/data" ]; then
+    log "Carrying over data/ (live database) from previous install"
+    cp -a "$PREV_DIR/data" "$APP_DIR/data"
+  fi
+fi
+
+# ------------------------------------------------------------------- .env ---
+if [ -f "$APP_DIR/.env" ]; then
+  log ".env already exists — leaving it completely untouched"
+else
+  log "Generating $APP_DIR/.env with fresh secrets"
+  rand_hex() { # $1 = number of bytes
+    if command -v openssl >/dev/null; then openssl rand -hex "$1";
+    else head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; fi
+  }
+  DASH_PASS="$(head -c 64 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 16)"
+  cat > "$APP_DIR/.env" <<EOF
+# Savio production config — generated by install.sh on $STAMP
+# chmod 600. NEVER commit or share this file.
+PORT=$APP_PORT
+JOIN_BASE_URL=https://app.savio.website
+SUPPORT_EMAIL=info@savio.website
+
+# --- Meta WhatsApp ---
+# WHATSAPP_TOKEN is the permanent System User token. It is EMPTY on purpose:
+# Ahmed fills it in on the server later. While empty, the bot cannot
+# send/receive WhatsApp messages (webhook + site still work).
+WHATSAPP_TOKEN=
+PHONE_NUMBER_ID=1549081881611233
+BOT_PHONE_NUMBER=201551711980
+# Optional approved AUTHENTICATION template name for join OTP delivery.
+WHATSAPP_AUTH_TEMPLATE=
+WHATSAPP_AUTH_TEMPLATE_LANG=ar_EG
+
+# --- Webhook verification (paste VERIFY_TOKEN into Meta App Dashboard) ---
+VERIFY_TOKEN=$(rand_hex 16)
+
+# --- Secrets ---
+OTP_SECRET=$(rand_hex 32)
+VAULT_KEY=$(rand_hex 32)
+
+# --- Owner dashboard (secret path prefix + login) ---
+ADMIN_PATH=/owner-$(rand_hex 8)
+DASHBOARD_USER=admin
+DASHBOARD_PASS=$DASH_PASS
+
+# --- AI providers (fill later; empty = that provider is skipped) ---
+GROQ_API_KEY=
+CLOUDFLARE_ACCOUNT_ID=
+CLOUDFLARE_API_TOKEN=
+OPENROUTER_API_KEY=
+EOF
+fi
+chmod 600 "$APP_DIR/.env"
+
+# ------------------------------------------------------------- dependencies --
+log "Installing production dependencies (npm)"
+cd "$APP_DIR"
+if ! npm ci --omit=dev; then
+  warn "npm ci failed — falling back to npm install --omit=dev"
+  npm install --omit=dev || die "npm install failed."
+fi
+
+chown -R savio:savio "$APP_DIR"
+chmod 600 "$APP_DIR/.env"
+
+# ------------------------------------------------------------ systemd unit --
+log "Installing systemd unit (savio.service)"
+cp "$APP_DIR/deploy/savio.service" /etc/systemd/system/savio.service
+systemctl daemon-reload
+systemctl enable savio
+systemctl restart savio || true
+sleep 2
+SVC_STATE="$(systemctl is-active savio || true)"
+if [ "$SVC_STATE" = "active" ]; then
+  log "Service savio is ACTIVE"
+else
+  warn "Service savio is '$SVC_STATE' — last log lines:"
+  journalctl -u savio -n 30 --no-pager || true
+fi
+
+# -------------------------------------------------------------- health check --
+HEALTH="not checked"
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if curl -fsS "http://127.0.0.1:$APP_PORT/health" >/dev/null 2>&1; then
+    HEALTH="OK (http://127.0.0.1:$APP_PORT/health responded)"
+    break
+  fi
+  HEALTH="no response yet (try $i/10)"
+  sleep 2
+done
+log "App health: $HEALTH"
+
+# ------------------------------------------------------------------- nginx --
+# NOTE: deploy/nginx-savio.conf in the tarball is only a template (example
+# domain, port 3000). The real server blocks are generated here for the
+# production domains and the app's real port (3100). Only OUR site file is
+# written — the elnahal-erp config and every other site are never touched.
+log "Installing nginx server blocks for ${DOMAINS[*]}"
+cat > "$NGINX_SITE" <<'EOF'
+# Savio — generated by install.sh. Proxies the three Savio hostnames to the
+# app on 127.0.0.1:3100. The owner dashboard lives under the secret
+# ADMIN_PATH prefix inside the app; nothing here exposes or hints at it.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name savio.website www.savio.website app.savio.website;
+
+    location / {
+        proxy_pass http://127.0.0.1:3100;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+EOF
+ln -sf "$NGINX_SITE" "$NGINX_LINK"
+if nginx -t; then
+  systemctl reload nginx || service nginx reload || nginx -s reload
+  log "nginx reloaded with Savio site enabled"
+else
+  rm -f "$NGINX_LINK"
+  die "nginx -t FAILED — Savio site was disabled again, nginx was NOT reloaded, ERP untouched. Fix the error above and re-run."
+fi
+
+# ----------------------------------------------------------------- certbot --
+log "Requesting Let's Encrypt certificates (best effort)"
+if ! command -v certbot >/dev/null; then
+  warn "certbot not installed — installing it (with the nginx plugin)"
+  apt-get update -qq || true
+  apt-get install -y certbot python3-certbot-nginx || warn "certbot installation failed — continuing on HTTP only."
+fi
+if command -v certbot >/dev/null; then
+  if certbot --nginx -d savio.website -d www.savio.website -d app.savio.website \
+       --non-interactive --agree-tos -m "$CERT_EMAIL" --redirect; then
+    log "Certificates installed — HTTPS is live"
+  else
+    warn "certbot FAILED (DNS not propagated yet?). The app still runs on HTTP."
+    warn "Re-run this installer later, or run certbot manually once DNS resolves."
+  fi
+else
+  warn "No certbot available — continuing on HTTP only."
+fi
+
+# ----------------------------------------------------------------- summary --
+get_env() { grep -E "^$1=" "$APP_DIR/.env" 2>/dev/null | head -1 | cut -d= -f2- || true; }
+V_TOKEN="$(get_env VERIFY_TOKEN)"
+A_PATH="$(get_env ADMIN_PATH)"
+D_USER="$(get_env DASHBOARD_USER)"
+D_PASS="$(get_env DASHBOARD_PASS)"
+SVC_STATE="$(systemctl is-active savio || true)"
+
+echo
+echo "======================================================================"
+echo "  SAVIO INSTALL SUMMARY"
+echo "======================================================================"
+echo "  Service status   : savio = $SVC_STATE   (app health: $HEALTH)"
+echo "  Site (HTTP)      : http://savio.website  /  http://app.savio.website"
+echo "----------------------------------------------------------------------"
+echo "  META WEBHOOK — paste these into the Meta App Dashboard:"
+echo "  Callback URL     : https://app.savio.website/webhook"
+echo "  Verify token     : $V_TOKEN"
+echo "----------------------------------------------------------------------"
+echo "  OWNER DASHBOARD (keep secret — photograph this box for Muse):"
+echo "  URL              : https://app.savio.website$A_PATH"
+echo "  ADMIN_PATH       : $A_PATH"
+echo "  Username         : $D_USER"
+echo "  Password         : $D_PASS"
+echo "----------------------------------------------------------------------"
+echo "  NOTE: WHATSAPP_TOKEN in /opt/savio/.env is still EMPTY."
+echo "  Fill it on the server, then:  systemctl restart savio"
+echo "======================================================================"
+if [ "$SVC_STATE" != "active" ]; then
+  warn "The savio service is NOT active — see the journal output above."
+  echo "SAVIO_INSTALL_DONE (with errors — service not active)"
+  exit 1
+fi
+echo "SAVIO_INSTALL_DONE"
